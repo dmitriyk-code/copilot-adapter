@@ -244,12 +244,18 @@ pub struct ChunkChoice {
 /// A streaming chat completion chunk (OpenAI-compatible SSE format).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatCompletionChunk {
+    /// Optional: Copilot sometimes emits empty keep-alive frames such as
+    /// `{"choices":[],"id":""}` that omit most fields.
+    #[serde(default)]
     pub id: String,
     /// Object type. Optional because Claude models via Copilot API omit it.
     #[serde(default = "default_chunk_object_type")]
     pub object: String,
+    #[serde(default)]
     pub created: i64,
+    #[serde(default)]
     pub model: String,
+    #[serde(default)]
     pub choices: Vec<ChunkChoice>,
     /// Token usage statistics. Most providers (including GitHub Copilot today)
     /// omit this field from streaming chunks; when present it takes precedence

@@ -556,6 +556,16 @@ where
                                     "Failed to parse SSE chunk JSON: {e}"
                                 ))
                             })?;
+
+                        // Skip empty no-op frames (no choices, no usage) — e.g.
+                        // Copilot's `{"choices":[],"id":""}`. They carry no data
+                        // and would otherwise seed downstream state (message id,
+                        // model) with empty values.
+                        if chunk.choices.is_empty() && chunk.usage.is_none() {
+                            tracing::debug!(chunk_id = %chunk.id, "Skipping empty SSE chunk");
+                            continue;
+                        }
+
                         yield chunk;
                     }
                 }
@@ -567,6 +577,39 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn collect_sse(input: &str) -> Vec<Result<ChatCompletionChunk, AppError>> {
+        use futures::StreamExt;
+        let bytes = bytes::Bytes::from(input.to_string());
+        let s = futures::stream::iter(vec![Ok::<bytes::Bytes, reqwest::Error>(bytes)]);
+        parse_sse_stream(s).collect().await
+    }
+
+    const CHUNK: &str = r#"{"id":"c1","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#;
+
+    #[tokio::test]
+    async fn sse_empty_noop_frame_is_skipped() {
+        let input = format!("data: {CHUNK}
+
+data: {{\"choices\":[],\"id\":\"\"}}
+
+data: {CHUNK}
+
+");
+        let r = collect_sse(&input).await;
+        assert_eq!(r.len(), 2);
+        assert!(r.iter().all(|c| c.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn sse_usage_only_frame_is_yielded() {
+        let input = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}
+
+";
+        let r = collect_sse(input).await;
+        assert_eq!(r.len(), 1);
+        assert!(r[0].as_ref().unwrap().usage.is_some());
+    }
 
     #[test]
     fn regex_fallback_standard_format() {

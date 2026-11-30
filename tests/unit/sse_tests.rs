@@ -230,3 +230,55 @@ async fn chunk_delta_skips_none_fields() {
     assert!(json.get("role").is_none());
     assert_eq!(json["content"], "test");
 }
+
+/// Regression: Copilot emits empty no-op frames like `{"choices":[],"id":""}`
+/// mid-stream. They must be skipped, not abort the stream with
+/// "missing field `created`".
+#[tokio::test]
+async fn parse_skips_empty_noop_frame() {
+    let input = format!(
+        "{}{}{}",
+        make_sse_frame(&make_chunk_json("c1", "Hello", None)),
+        make_sse_frame(r#"{"choices":[],"id":""}"#),
+        make_sse_frame(&make_chunk_json("c1", " world", Some("stop"))),
+    );
+    let byte_stream = stream::iter(vec![Ok::<Bytes, reqwest::Error>(Bytes::from(input))]);
+    let results: Vec<_> = parse_sse_stream(byte_stream).collect().await;
+
+    assert_eq!(results.len(), 2, "empty frame should be skipped");
+    let chunks: Vec<ChatCompletionChunk> = results.into_iter().map(|r| r.unwrap()).collect();
+    assert_eq!(chunks[0].choices[0].delta.content.as_deref(), Some("Hello"));
+    assert_eq!(chunks[1].choices[0].delta.content.as_deref(), Some(" world"));
+}
+
+/// An empty no-op frame arriving first must not be yielded (it would seed
+/// the message id/model with empty strings).
+#[tokio::test]
+async fn parse_skips_leading_empty_frame() {
+    let input = format!(
+        "{}{}",
+        make_sse_frame(r#"{"choices":[],"id":""}"#),
+        make_sse_frame(&make_chunk_json("c1", "Hi", Some("stop"))),
+    );
+    let byte_stream = stream::iter(vec![Ok::<Bytes, reqwest::Error>(Bytes::from(input))]);
+    let results: Vec<_> = parse_sse_stream(byte_stream).collect().await;
+
+    assert_eq!(results.len(), 1);
+    let chunk = results.into_iter().next().unwrap().unwrap();
+    assert_eq!(chunk.id, "c1");
+    assert_eq!(chunk.model, "gpt-4");
+}
+
+/// Usage-only trailing frames (no choices, no id/created/model) parse and
+/// are yielded so real token counts still reach the client.
+#[tokio::test]
+async fn parse_usage_only_frame() {
+    let json = r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
+    let byte_stream = stream::iter(vec![Ok::<Bytes, reqwest::Error>(Bytes::from(make_sse_frame(json)))]);
+    let results: Vec<_> = parse_sse_stream(byte_stream).collect().await;
+
+    assert_eq!(results.len(), 1);
+    let chunk = results.into_iter().next().unwrap().unwrap();
+    assert!(chunk.choices.is_empty());
+    assert!(chunk.usage.is_some());
+}
