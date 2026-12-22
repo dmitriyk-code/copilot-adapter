@@ -8,6 +8,7 @@
 
 use copilot_adapter::anthropic::types::*;
 use copilot_adapter::copilot::types::*;
+use copilot_adapter::anthropic::types::ContentBlock;
 
 // ===========================================================================
 // Task 4.1: OutputConfig and AnthropicRequest fields

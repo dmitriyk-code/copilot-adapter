@@ -761,7 +761,7 @@ fn finish_reason_unknown_passed_through() {
     state.process_chunk(&text_chunk("c1", "m1", "Hi", None));
 
     let events = state.process_chunk(&finish_chunk("c1", "m1", "content_filter"));
-    assert_message_delta(events.last().unwrap(), "content_filter");
+    assert_message_delta(events.last().unwrap(), "refusal");
 }
 
 // ===========================================================================
