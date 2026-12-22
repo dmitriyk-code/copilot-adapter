@@ -589,7 +589,7 @@ fn map_stop_reason_values() {
     );
     assert_eq!(
         map_stop_reason(Some("content_filter")),
-        Some("content_filter".to_string())
+        Some("refusal".to_string())
     );
     assert_eq!(map_stop_reason(None), None);
 }

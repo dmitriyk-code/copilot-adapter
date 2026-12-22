@@ -857,6 +857,11 @@ pub fn map_stop_reason(finish_reason: Option<&str>) -> Option<String> {
     finish_reason.map(|r| match r {
         "stop" => "end_turn".to_string(),
         "length" => "max_tokens".to_string(),
+        "tool_calls" => "tool_use".to_string(),
+        // Upstream safety guardrails blocked the response. Anthropic's
+        // native equivalent is `refusal`, which Claude Code surfaces to the
+        // user; passing `content_filter` through makes the turn end silently.
+        "content_filter" => "refusal".to_string(),
         other => other.to_string(),
     })
 }

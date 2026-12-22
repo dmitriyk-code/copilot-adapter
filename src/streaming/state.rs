@@ -454,12 +454,10 @@ impl StreamingState {
         }
 
         // Map OpenAI finish_reason → Anthropic stop_reason.
-        let stop_reason = match reason {
-            "tool_calls" => Some("tool_use".to_string()),
-            "stop" => Some("end_turn".to_string()),
-            "length" => Some("max_tokens".to_string()),
-            other => Some(other.to_string()),
-        };
+        if reason == "content_filter" {
+            tracing::warn!("Upstream content filter blocked the response; reporting stop_reason=refusal");
+        }
+        let stop_reason = crate::anthropic::types::map_stop_reason(Some(reason));
 
         events.push(StreamEvent::MessageDelta {
             delta: MessageDeltaBody {
