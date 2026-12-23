@@ -504,6 +504,9 @@ impl CopilotClient {
     }
 }
 
+/// Maximum time to wait for the next upstream SSE chunk before aborting.
+const SSE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Parse a raw byte stream of SSE data into a stream of `ChatCompletionChunk`s.
 ///
 /// Handles:
@@ -520,19 +523,29 @@ where
     async_stream::try_stream! {
         use futures::StreamExt;
 
-        let mut buf = String::new();
+        // Buffer raw bytes: decoding each network chunk separately would corrupt
+        // multi-byte UTF-8 characters split across chunk boundaries.
+        let mut buf: Vec<u8> = Vec::new();
         let mut stream = std::pin::pin!(byte_stream);
 
-        while let Some(chunk_result) = stream.next().await {
+        loop {
+            let next = tokio::time::timeout(SSE_IDLE_TIMEOUT, stream.next())
+                .await
+                .map_err(|_| AppError::Internal(format!(
+                    "Upstream stream stalled: no data for {}s",
+                    SSE_IDLE_TIMEOUT.as_secs()
+                )))?;
+            let Some(chunk_result) = next else { break };
             let chunk = chunk_result.map_err(|e| {
                 AppError::Internal(format!("Stream read error: {e}"))
             })?;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            buf.extend_from_slice(&chunk);
 
-            // Process all complete SSE frames (delimited by double newline).
-            while let Some(pos) = buf.find("\n\n") {
-                let frame = buf[..pos].to_string();
-                buf = buf[pos + 2..].to_string();
+            // Process all complete SSE frames (delimited by a blank line,
+            // either `\n\n` or `\r\n\r\n`).
+            while let Some((pos, delim_len)) = find_frame_end(&buf) {
+                let frame_bytes: Vec<u8> = buf.drain(..pos + delim_len).take(pos).collect();
+                let frame = String::from_utf8_lossy(&frame_bytes);
 
                 for line in frame.lines() {
                     let line = line.trim();
@@ -574,6 +587,17 @@ where
     }
 }
 
+/// Find the end of the first complete SSE frame in `buf`.
+/// Returns the frame length and the delimiter length.
+fn find_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
+    let lf = buf.windows(2).position(|w| w == b"\n\n").map(|p| (p, 2));
+    let crlf = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| (p, 4));
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+        (a, b) => a.or(b),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,6 +610,22 @@ mod tests {
     }
 
     const CHUNK: &str = r#"{"id":"c1","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"Hi"},"finish_reason":null}]}"#;
+
+    #[tokio::test]
+    async fn sse_utf8_split_across_chunks_is_preserved() {
+        use futures::StreamExt;
+        let full = r#"data: {"id":"c1","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"日本"},"finish_reason":null}]}"#.to_string() + "\r\n\r\n";
+        let bytes = full.as_bytes();
+        let split = full.find('日').unwrap() + 1; // inside the 3-byte char
+        let parts = vec![
+            Ok::<bytes::Bytes, reqwest::Error>(bytes::Bytes::copy_from_slice(&bytes[..split])),
+            Ok(bytes::Bytes::copy_from_slice(&bytes[split..])),
+        ];
+        let r: Vec<_> = parse_sse_stream(futures::stream::iter(parts)).collect().await;
+        assert_eq!(r.len(), 1);
+        let chunk = r.into_iter().next().unwrap().unwrap();
+        assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("日本"));
+    }
 
     #[tokio::test]
     async fn sse_empty_noop_frame_is_skipped() {

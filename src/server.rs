@@ -6,7 +6,6 @@ use axum::http::Request;
 use axum::middleware;
 use axum::response::Response;
 use axum::{routing::get, Router};
-use tower_http::cors::CorsLayer;
 
 use crate::auth::token::TokenManager;
 use crate::conversation_log::ConversationLogger;
@@ -114,7 +113,6 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/v1/models/:model", get(handlers::models::get_model))
         .with_state(state)
         .layer(middleware::from_fn(request_tracing))
-        .layer(CorsLayer::permissive())
 }
 
 /// Start the HTTP server on the given host and port.
@@ -131,7 +129,11 @@ pub async fn run(
     config: AdapterConfig,
     status_path: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
-    let http_client = reqwest::Client::new();
+    // Only a connect timeout: responses may stream for a long time. Stalled
+    // streams are bounded by the idle timeout in `parse_sse_stream`.
+    let http_client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .build()?;
     let models_cache = ModelsCache::new(config.models_cache_ttl);
 
     let conversation_logger = if let Some(ref path) = config.conversation_log_path {
