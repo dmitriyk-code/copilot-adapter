@@ -47,11 +47,18 @@ impl TokenStorage for InMemoryStorage {
 /// Create an `AppState` wired to the given mock servers.
 ///
 /// Shared by tool-related integration test files to avoid duplication.
+/// Uses XML tool injection (`native_tools: false`), since most tool tests
+/// exercise the XML pipeline. Production defaults to native tools; use
+/// `create_test_state_native_tools` for that path.
 pub async fn create_test_state(
     copilot_api_url: String,
     github_addr: std::net::SocketAddr,
 ) -> Arc<AppState> {
-    create_test_state_with_config(copilot_api_url, github_addr, AdapterConfig::default()).await
+    let config = AdapterConfig {
+        native_tools: false,
+        ..AdapterConfig::default()
+    };
+    create_test_state_with_config(copilot_api_url, github_addr, config).await
 }
 
 /// Create an `AppState` with native tools enabled.

@@ -591,7 +591,7 @@ async fn upstream_usage_in_chunk_overrides_tiktoken() {
     let (github_addr, _h2) = spawn_mock_github().await;
 
     let state =
-        super::test_helpers::create_test_state(format!("http://{copilot_addr}/chat/completions"), github_addr)
+        super::test_helpers::create_test_state_native_tools(format!("http://{copilot_addr}/chat/completions"), github_addr)
             .await;
     let app = build_router(state);
 
