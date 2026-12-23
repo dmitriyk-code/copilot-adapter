@@ -189,6 +189,7 @@ fn default_input_schema() -> InputSchema {
         schema_type: "object".to_string(),
         properties: None,
         required: None,
+        extra: Default::default(),
     }
 }
 
@@ -201,6 +202,11 @@ pub struct InputSchema {
     pub properties: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub required: Option<Vec<String>>,
+    /// Any other JSON Schema keywords (`$defs`, `additionalProperties`,
+    /// `anyOf`, `description`, ...). Preserved so `$ref`s and constraints
+    /// survive translation to the OpenAI format.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ToolDefinition {
@@ -862,7 +868,12 @@ pub fn map_stop_reason(finish_reason: Option<&str>) -> Option<String> {
         // native equivalent is `refusal`, which Claude Code surfaces to the
         // user; passing `content_filter` through makes the turn end silently.
         "content_filter" => "refusal".to_string(),
-        other => other.to_string(),
+        // Anything else is not a valid Anthropic stop_reason; clients may
+        // reject or mishandle it, so fall back to a normal end of turn.
+        other => {
+            tracing::warn!(finish_reason = other, "Unknown upstream finish_reason; reporting end_turn");
+            "end_turn".to_string()
+        }
     })
 }
 

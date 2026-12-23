@@ -53,10 +53,10 @@ pub struct StreamingState {
     message_started: bool,
     /// Whether the current content block is open.
     block_open: bool,
-    /// Whether a `message_delta` (finish) event has already been emitted via
-    /// `handle_finish()`. Used by `finalize()` to ensure the required
-    /// `message_delta` is always emitted before `message_stop`.
-    finish_emitted: bool,
+    /// Anthropic stop reason recorded by `handle_finish()`. The
+    /// `message_delta` carrying it is emitted by `finalize()`, after any
+    /// trailing usage-only chunks have been seen.
+    stop_reason: Option<String>,
     /// Events buffered during an open tool_use block. Flushed when the
     /// block completes normally; discarded if truncated by `finish_reason`
     /// `"length"`.
@@ -79,11 +79,18 @@ pub struct StreamingState {
     /// Accumulated tool call argument JSON for token counting at stream end.
     output_tool_json: String,
 
+    /// Offset in `output_tool_json` where the current tool's arguments begin,
+    /// so a truncated tool can be discarded without losing earlier ones.
+    current_tool_json_start: usize,
+
     /// Real input token count from the upstream API (if provided).
     upstream_input_tokens: Option<u32>,
 
     /// Real output token count from the upstream API (if provided).
     upstream_output_tokens: Option<u32>,
+
+    /// Model name used in `message_start` when no upstream chunk provides one.
+    fallback_model: Option<String>,
 }
 
 impl StreamingState {
@@ -107,16 +114,25 @@ impl StreamingState {
             name_mapping,
             message_started: false,
             block_open: false,
-            finish_emitted: false,
+            stop_reason: None,
+            fallback_model: None,
             tool_use_buffer: Vec::new(),
             current_openai_tool_index: None,
             truncated_openai_tool_indices: HashSet::new(),
             input_tokens,
             output_text: String::new(),
             output_tool_json: String::new(),
+            current_tool_json_start: 0,
             upstream_input_tokens: None,
             upstream_output_tokens: None,
         }
+    }
+
+    /// Set the model reported in `message_start` if the upstream never
+    /// provides one (e.g. an empty stream).
+    pub fn with_fallback_model(mut self, model: impl Into<String>) -> Self {
+        self.fallback_model = Some(model.into());
+        self
     }
 
     /// Process an OpenAI streaming chunk and return zero or more Anthropic
@@ -125,14 +141,16 @@ impl StreamingState {
     /// The first chunk triggers a `message_start` event. Subsequent chunks
     /// produce `content_block_start`, `content_block_delta`, and
     /// `content_block_stop` events as content arrives. A chunk with a
-    /// `finish_reason` produces a `message_delta` event with the translated
-    /// stop reason.
+    /// `finish_reason` closes open blocks and records the stop reason; the
+    /// `message_delta` itself is emitted by [`finalize`](Self::finalize).
     pub fn process_chunk(&mut self, chunk: &ChatCompletionChunk) -> Vec<StreamEvent> {
         let mut events = Vec::new();
 
         // Extract message info from the first chunk.
-        if self.message_id.is_none() {
+        if self.message_id.is_none() && !chunk.id.is_empty() {
             self.message_id = Some(chunk.id.clone());
+        }
+        if self.model.is_none() && !chunk.model.is_empty() {
             self.model = Some(chunk.model.clone());
         }
 
@@ -175,22 +193,22 @@ impl StreamingState {
 
     /// Finalize the stream and return closing events.
     ///
-    /// Closes any open content block, emits `message_delta` (if not already
-    /// emitted by a `finish_reason` chunk), and emits the terminal
-    /// `message_stop`. The Anthropic SSE protocol requires a `message_delta`
-    /// between the last `content_block_stop` and `message_stop`.
+    /// Closes any open content block, emits `message_delta` with the
+    /// recorded stop reason (`end_turn` if no `finish_reason` was seen) and
+    /// usage, and emits the terminal `message_stop`. Emitting the delta here
+    /// rather than on `finish_reason` lets usage sent in a trailing chunk
+    /// (OpenAI `include_usage` pattern) override the local estimate.
     ///
     /// Must be called exactly once after the upstream chunk stream ends.
-    ///
-    /// Returns an empty vec if no chunks were ever processed (i.e.,
-    /// `message_start` was never emitted), preventing a malformed stream
-    /// with a lone `message_stop`.
+    /// If no chunks were processed, a synthetic `message_start` is emitted
+    /// first so the client always receives a well-formed message.
     pub fn finalize(&mut self) -> Vec<StreamEvent> {
-        if !self.message_started {
-            return vec![];
-        }
-
         let mut events = Vec::new();
+
+        if !self.message_started {
+            events.push(self.build_message_start());
+            self.message_started = true;
+        }
 
         // Flush any buffered tool_use events (stream ended without explicit
         // finish — treat the tool as complete, preserving existing behavior).
@@ -204,18 +222,21 @@ impl StreamingState {
             self.block_open = false;
         }
 
-        // Emit message_delta if no finish_reason chunk was received (e.g.,
-        // the upstream stream was truncated or dropped). The Anthropic
-        // protocol mandates message_delta before message_stop.
-        if !self.finish_emitted {
-            events.push(StreamEvent::MessageDelta {
-                delta: MessageDeltaBody {
-                    stop_reason: Some("end_turn".to_string()),
-                    stop_sequence: None,
-                },
-                usage: MessageDeltaUsage { output_tokens: self.compute_output_tokens() },
-            });
-        }
+        // The Anthropic protocol mandates message_delta before message_stop.
+        // Without a finish_reason (dropped/truncated upstream) use end_turn.
+        let stop_reason = self
+            .stop_reason
+            .take()
+            .unwrap_or_else(|| "end_turn".to_string());
+        events.push(StreamEvent::MessageDelta {
+            delta: MessageDeltaBody {
+                stop_reason: Some(stop_reason),
+                stop_sequence: None,
+            },
+            usage: MessageDeltaUsage {
+                output_tokens: self.compute_output_tokens(),
+            },
+        });
 
         // Terminal event.
         events.push(StreamEvent::MessageStop {});
@@ -350,6 +371,7 @@ impl StreamingState {
             self.current_block_type = Some(ContentBlockType::ToolUse);
             self.block_open = true;
             self.current_openai_tool_index = Some(idx);
+            self.current_tool_json_start = self.output_tool_json.len();
         }
 
         // Buffer input_json_delta for argument fragments and accumulate
@@ -413,7 +435,7 @@ impl StreamingState {
 
             // Discard accumulated tool JSON — the tool call was incomplete
             // and should not contribute to output token count.
-            self.output_tool_json.clear();
+            self.output_tool_json.truncate(self.current_tool_json_start);
 
             // Emit a text block explaining the truncation so Claude Code
             // sees a text-only response and can fire max_tokens escalation.
@@ -457,19 +479,7 @@ impl StreamingState {
         if reason == "content_filter" {
             tracing::warn!("Upstream content filter blocked the response; reporting stop_reason=refusal");
         }
-        let stop_reason = crate::anthropic::types::map_stop_reason(Some(reason));
-
-        events.push(StreamEvent::MessageDelta {
-            delta: MessageDeltaBody {
-                stop_reason,
-                stop_sequence: None,
-            },
-            usage: MessageDeltaUsage {
-                output_tokens: self.compute_output_tokens(),
-            },
-        });
-
-        self.finish_emitted = true;
+        self.stop_reason = crate::anthropic::types::map_stop_reason(Some(reason));
 
         events
     }
@@ -485,10 +495,21 @@ impl StreamingState {
     /// Build the `message_start` event using the stored message ID, model,
     /// and real input token count.
     fn build_message_start(&self) -> StreamEvent {
+        let synthetic_id;
+        let id = match self.message_id.as_deref() {
+            Some(id) => id,
+            None => {
+                synthetic_id = uuid::Uuid::new_v4().simple().to_string();
+                &synthetic_id
+            }
+        };
         StreamEvent::MessageStart {
             message: build_message_start_response(
-                self.message_id.as_deref().unwrap_or("unknown"),
-                self.model.as_deref().unwrap_or("unknown"),
+                id,
+                self.model
+                    .as_deref()
+                    .or(self.fallback_model.as_deref())
+                    .unwrap_or("unknown"),
                 self.compute_input_tokens(),
             ),
         }
@@ -503,8 +524,8 @@ impl StreamingState {
         if let Some(tokens) = self.upstream_output_tokens {
             return tokens;
         }
-        let combined = format!("{}{}", self.output_text, self.output_tool_json);
-        token_counter::count_output_tokens(&combined)
+        token_counter::count_output_tokens(&self.output_text)
+            + token_counter::count_output_tokens(&self.output_tool_json)
     }
 
     /// Compute the input token count for the response.

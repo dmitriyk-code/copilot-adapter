@@ -130,6 +130,7 @@ fn count_tokens_with_tool_definitions() {
                         "path": {"type": "string"}
                     })),
                     required: Some(vec!["pattern".to_string()]),
+                    extra: Default::default(),
                 },
             },
             ToolDefinition {
@@ -141,6 +142,7 @@ fn count_tokens_with_tool_definitions() {
                         "path": {"type": "string"}
                     })),
                     required: Some(vec!["path".to_string()]),
+                    extra: Default::default(),
                 },
             },
         ]),
@@ -419,6 +421,7 @@ fn count_tokens_full_conversation() {
                     "pattern": {"type": "string"}
                 })),
                 required: Some(vec!["pattern".to_string()]),
+                extra: Default::default(),
             },
         }]),
     };

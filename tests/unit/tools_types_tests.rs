@@ -336,6 +336,7 @@ fn anthropic_tool_definition_serializes() {
                 "command": { "type": "string" }
             })),
             required: Some(vec!["command".to_string()]),
+            extra: Default::default(),
         },
     };
     let json = serde_json::to_value(&tool).unwrap();
@@ -360,6 +361,7 @@ fn anthropic_tool_definition_without_optional_fields() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     };
     let json = serde_json::to_value(&tool).unwrap();
@@ -383,6 +385,7 @@ fn anthropic_tool_definition_roundtrip() {
                 "path": { "type": "string" }
             })),
             required: Some(vec!["path".to_string()]),
+            extra: Default::default(),
         },
     };
     let json_str = serde_json::to_string(&tool).unwrap();

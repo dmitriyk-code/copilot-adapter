@@ -591,6 +591,15 @@ fn map_stop_reason_values() {
         map_stop_reason(Some("content_filter")),
         Some("refusal".to_string())
     );
+    assert_eq!(
+        map_stop_reason(Some("tool_calls")),
+        Some("tool_use".to_string())
+    );
+    // Unknown reasons are not valid Anthropic stop reasons: fall back to end_turn.
+    assert_eq!(
+        map_stop_reason(Some("some_new_reason")),
+        Some("end_turn".to_string())
+    );
     assert_eq!(map_stop_reason(None), None);
 }
 

@@ -282,16 +282,16 @@ fn text_only_streaming() {
         "!",
         Some("stop"),
     ));
-    assert_eq!(events.len(), 3);
+    assert_eq!(events.len(), 2);
     assert_text_delta(&events[0], 0, "!");
-    // finish closes the block and emits message_delta
+    // finish closes the block; message_delta is deferred to finalize
     assert_block_stop(&events[1], 0);
-    assert_message_delta(&events[2], "end_turn");
 
-    // Finalize: message_stop only (block already closed by finish)
+    // Finalize: message_delta + message_stop (block already closed by finish)
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "end_turn");
+    assert_message_stop(&events[1]);
 }
 
 #[test]
@@ -303,9 +303,13 @@ fn text_streaming_finish_reason_length() {
 
     // Finish with length
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 2);
+    assert_eq!(events.len(), 1);
     assert_block_stop(&events[0], 0);
-    assert_message_delta(&events[1], "max_tokens");
+
+    let events = state.finalize();
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 #[test]
@@ -365,19 +369,19 @@ fn single_tool_call_streaming() {
         "claude-sonnet-4",
         "tool_calls",
     ));
-    // Flushed: block_start + 3 deltas, then block_stop + message_delta
-    assert_eq!(events.len(), 6);
+    // Flushed: block_start + 3 deltas, then block_stop
+    assert_eq!(events.len(), 5);
     assert_tool_use_block_start(&events[0], 0, "call_abc123", "bash");
     assert_input_json_delta(&events[1], 0, "{\"co");
     assert_input_json_delta(&events[2], 0, "mmand\":\"ls");
     assert_input_json_delta(&events[3], 0, "\"}");
     assert_block_stop(&events[4], 0);
-    assert_message_delta(&events[5], "tool_use");
 
     // Finalize
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "tool_use");
+    assert_message_stop(&events[1]);
 }
 
 #[test]
@@ -404,8 +408,8 @@ fn tool_call_with_name_restoration() {
 
     // Finish to flush buffer
     let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
-    // Flushed: block_start + delta, then block_stop + message_delta
-    assert_eq!(events.len(), 4);
+    // Flushed: block_start + delta, then block_stop
+    assert_eq!(events.len(), 3);
     // Name should be restored to original
     assert_tool_use_block_start(
         &events[0],
@@ -415,7 +419,9 @@ fn tool_call_with_name_restoration() {
     );
     assert_input_json_delta(&events[1], 0, "{}");
     assert_block_stop(&events[2], 0);
-    assert_message_delta(&events[3], "tool_use");
+
+    let events = state.finalize();
+    assert_message_delta(&events[0], "tool_use");
 }
 
 #[test]
@@ -454,12 +460,14 @@ fn tool_call_without_id_gets_synthetic_id() {
 
     // Finish to flush buffer
     let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
-    // Flushed: block_start, then block_stop + message_delta
-    assert_eq!(events.len(), 3);
+    // Flushed: block_start, then block_stop
+    assert_eq!(events.len(), 2);
     // Should use synthetic "call_0"
     assert_tool_use_block_start(&events[0], 0, "call_0", "test_tool");
     assert_block_stop(&events[1], 0);
-    assert_message_delta(&events[2], "tool_use");
+
+    let events = state.finalize();
+    assert_message_delta(&events[0], "tool_use");
 }
 
 // ===========================================================================
@@ -501,17 +509,17 @@ fn mixed_text_then_tool_streaming() {
 
     // Finish — buffer flushed
     let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
-    // Flushed: tool block_start + 2 deltas, then block_stop + message_delta
-    assert_eq!(events.len(), 5);
+    // Flushed: tool block_start + 2 deltas, then block_stop
+    assert_eq!(events.len(), 4);
     assert_tool_use_block_start(&events[0], 1, "call_1", "bash"); // tool at index 1
     assert_input_json_delta(&events[1], 1, "{\"command\"");
     assert_input_json_delta(&events[2], 1, ":\"ls\"}");
     assert_block_stop(&events[3], 1);
-    assert_message_delta(&events[4], "tool_use");
 
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "tool_use");
+    assert_message_stop(&events[1]);
 }
 
 // ===========================================================================
@@ -575,15 +583,15 @@ fn parallel_tool_calls_streaming() {
 
     // Finish — flushes third tool
     let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 3);
     assert_tool_use_block_start(&events[0], 2, "call_c", "write_file");
     assert_input_json_delta(&events[1], 2, "{}");
     assert_block_stop(&events[2], 2);
-    assert_message_delta(&events[3], "tool_use");
 
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "tool_use");
+    assert_message_stop(&events[1]);
 }
 
 // ===========================================================================
@@ -670,16 +678,18 @@ fn finalize_closes_open_tool_block() {
 }
 
 #[test]
-fn finalize_after_finish_emits_only_message_stop() {
+fn finalize_after_finish_emits_delta_and_stop_only() {
     let mut state = StreamingState::new(HashMap::new(), 0);
 
     let events = state.process_chunk(&text_chunk("c1", "m1", "Hi", Some("stop")));
-    assert_eq!(events.len(), 5); // msg_start, block_start, delta, block_stop, msg_delta
+    assert_eq!(events.len(), 4); // msg_start, block_start, delta, block_stop
 
-    // Block was already closed by finish, so finalize just emits message_stop
+    // Block was already closed by finish, so finalize emits no block_stop —
+    // only the deferred message_delta and message_stop.
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "end_turn");
+    assert_message_stop(&events[1]);
 }
 
 // ===========================================================================
@@ -734,7 +744,9 @@ fn finish_reason_stop_maps_to_end_turn() {
     state.process_chunk(&text_chunk("c1", "m1", "Hi", None));
 
     let events = state.process_chunk(&finish_chunk("c1", "m1", "stop"));
-    assert_message_delta(events.last().unwrap(), "end_turn");
+    assert!(!events.iter().any(|e| matches!(e, StreamEvent::MessageDelta { .. })));
+    let events = state.finalize();
+    assert_message_delta(&events[events.len() - 2], "end_turn");
 }
 
 #[test]
@@ -743,7 +755,9 @@ fn finish_reason_length_maps_to_max_tokens() {
     state.process_chunk(&text_chunk("c1", "m1", "Hi", None));
 
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_message_delta(events.last().unwrap(), "max_tokens");
+    assert!(!events.iter().any(|e| matches!(e, StreamEvent::MessageDelta { .. })));
+    let events = state.finalize();
+    assert_message_delta(&events[events.len() - 2], "max_tokens");
 }
 
 #[test]
@@ -752,29 +766,48 @@ fn finish_reason_tool_calls_maps_to_tool_use() {
     state.process_chunk(&tool_call_start_chunk("c1", "m1", 0, "call_1", "t", "{}"));
 
     let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
-    assert_message_delta(events.last().unwrap(), "tool_use");
+    assert!(!events.iter().any(|e| matches!(e, StreamEvent::MessageDelta { .. })));
+    let events = state.finalize();
+    assert_message_delta(&events[events.len() - 2], "tool_use");
 }
 
 #[test]
-fn finish_reason_unknown_passed_through() {
+fn finish_reason_content_filter_maps_to_refusal() {
     let mut state = StreamingState::new(HashMap::new(), 0);
     state.process_chunk(&text_chunk("c1", "m1", "Hi", None));
 
-    let events = state.process_chunk(&finish_chunk("c1", "m1", "content_filter"));
-    assert_message_delta(events.last().unwrap(), "refusal");
+    state.process_chunk(&finish_chunk("c1", "m1", "content_filter"));
+    let events = state.finalize();
+    assert_message_delta(&events[events.len() - 2], "refusal");
+}
+
+/// Unknown finish reasons are not valid Anthropic stop reasons and fall
+/// back to `end_turn` rather than being passed through.
+#[test]
+fn finish_reason_unknown_maps_to_end_turn() {
+    let mut state = StreamingState::new(HashMap::new(), 0);
+    state.process_chunk(&text_chunk("c1", "m1", "Hi", None));
+
+    state.process_chunk(&finish_chunk("c1", "m1", "some_new_reason"));
+    let events = state.finalize();
+    assert_message_delta(&events[events.len() - 2], "end_turn");
 }
 
 // ===========================================================================
 // Test: edge cases
 // ===========================================================================
 
+/// No chunks processed and no fallback model — finalize still emits a
+/// well-formed message (synthetic message_start + message_delta + stop)
+/// rather than a lone message_stop.
 #[test]
-fn finalize_on_unstarted_state_emits_nothing() {
+fn finalize_on_unstarted_state_emits_synthetic_message() {
     let mut state = StreamingState::new(HashMap::new(), 0);
-    // No chunks processed — finalize should return empty vec to avoid
-    // a malformed stream with a lone message_stop.
     let events = state.finalize();
-    assert!(events.is_empty());
+    assert_eq!(events.len(), 3);
+    assert_message_start(&events[0]);
+    assert_message_delta(&events[1], "end_turn");
+    assert_message_stop(&events[2]);
 }
 
 #[test]
@@ -895,7 +928,7 @@ fn tool_call_truncated_by_length() {
 
     // Truncated by length — tool_use block discarded, text notice emitted
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 4); // text_start + text_delta + text_stop + message_delta
+    assert_eq!(events.len(), 3); // text_start + text_delta + text_stop
     assert_text_block_start(&events[0], 0);
     assert_text_delta(
         &events[1],
@@ -903,15 +936,15 @@ fn tool_call_truncated_by_length() {
         "[Tool call to \"Write\" was truncated due to output token limit]",
     );
     assert_block_stop(&events[2], 0);
-    assert_message_delta(&events[3], "max_tokens");
 
     // Verify truncation was tracked
     assert!(state.truncated_openai_tool_indices().contains(&0));
 
-    // Finalize — just message_stop
+    // Finalize — deferred message_delta(max_tokens) + message_stop
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 /// Text block followed by a tool call that gets truncated by length.
@@ -943,7 +976,7 @@ fn text_then_tool_truncated_by_length() {
 
     // Truncated by length — tool_use block dropped, truncation notice emitted
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 4); // text_start + text_delta + text_stop + message_delta
+    assert_eq!(events.len(), 3); // text_start + text_delta + text_stop
     assert_text_block_start(&events[0], 1); // index 1 (after the original text block at 0)
     assert_text_delta(
         &events[1],
@@ -951,14 +984,14 @@ fn text_then_tool_truncated_by_length() {
         "[Tool call to \"Write\" was truncated due to output token limit]",
     );
     assert_block_stop(&events[2], 1);
-    assert_message_delta(&events[3], "max_tokens");
 
     // Verify truncation tracked
     assert!(state.truncated_openai_tool_indices().contains(&0));
 
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 /// Two parallel tool calls: first completes, second is truncated.
@@ -992,7 +1025,7 @@ fn first_tool_complete_second_truncated() {
 
     // Truncated by length — second tool dropped, truncation notice emitted
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 4); // text_start + text_delta + text_stop + message_delta
+    assert_eq!(events.len(), 3); // text_start + text_delta + text_stop
     assert_text_block_start(&events[0], 1); // index 1 (first tool was at 0)
     assert_text_delta(
         &events[1],
@@ -1000,15 +1033,15 @@ fn first_tool_complete_second_truncated() {
         "[Tool call to \"Write\" was truncated due to output token limit]",
     );
     assert_block_stop(&events[2], 1);
-    assert_message_delta(&events[3], "max_tokens");
 
     // Only second tool was truncated
     assert!(!state.truncated_openai_tool_indices().contains(&0));
     assert!(state.truncated_openai_tool_indices().contains(&1));
 
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 /// Even if the tool call has complete-looking JSON, finish_reason="length"
@@ -1027,7 +1060,7 @@ fn tool_call_with_length_finish_but_complete_json() {
 
     // Finish with "length" — tool is STILL dropped (always-drop policy) + notice
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 4); // text_start + text_delta + text_stop + message_delta
+    assert_eq!(events.len(), 3); // text_start + text_delta + text_stop
     assert_text_block_start(&events[0], 0);
     assert_text_delta(
         &events[1],
@@ -1035,13 +1068,13 @@ fn tool_call_with_length_finish_but_complete_json() {
         "[Tool call to \"Bash\" was truncated due to output token limit]",
     );
     assert_block_stop(&events[2], 0);
-    assert_message_delta(&events[3], "max_tokens");
 
     assert!(state.truncated_openai_tool_indices().contains(&0));
 
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 /// Single tool call truncated by length — verifies the truncation notice
@@ -1065,13 +1098,17 @@ fn tool_call_truncated_single_tool_name_in_notice() {
 
     // Truncated by length — notice should include the tool name "Write"
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 3);
     assert_text_delta(
         &events[1],
         0,
         "[Tool call to \"Write\" was truncated due to output token limit]",
     );
-    assert_message_delta(&events[3], "max_tokens");
+
+    let events = state.finalize();
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 /// Truncation notice uses the restored (original) tool name, not the
@@ -1099,13 +1136,17 @@ fn truncated_tool_uses_restored_name_in_notice() {
 
     // Truncated by length — notice should use the RESTORED name
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 3);
     assert_text_delta(
         &events[1],
         0,
         "[Tool call to \"mcp__codemogger__codemogger_search\" was truncated due to output token limit]",
     );
-    assert_message_delta(&events[3], "max_tokens");
+
+    let events = state.finalize();
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 /// finish_reason="length" during a text block (not tool_use) should NOT
@@ -1116,16 +1157,21 @@ fn length_finish_during_text_block_no_notice() {
 
     // Text block with finish_reason="length" on the same chunk
     let events = state.process_chunk(&text_chunk("c1", "m1", "Hello world", Some("length")));
-    // message_start + text_start + text_delta + text_stop + message_delta
-    assert_eq!(events.len(), 5);
+    // message_start + text_start + text_delta + text_stop
+    assert_eq!(events.len(), 4);
     assert_message_start(&events[0]);
     assert_text_block_start(&events[1], 0);
     assert_text_delta(&events[2], 0, "Hello world");
     assert_block_stop(&events[3], 0);
-    assert_message_delta(&events[4], "max_tokens");
 
     // No truncation recorded
     assert!(state.truncated_openai_tool_indices().is_empty());
+
+    // No notice block from finalize either — just delta + stop
+    let events = state.finalize();
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 /// Tool calls that finish normally (finish_reason="tool_calls") should
@@ -1148,19 +1194,19 @@ fn tool_call_normal_finish_with_buffering() {
     // Normal finish — buffer flushed, block closed
     let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
     // Flushed: tool_use start + 2 deltas
-    // Then: block_stop + message_delta
-    assert_eq!(events.len(), 5);
+    // Then: block_stop (message_delta deferred to finalize)
+    assert_eq!(events.len(), 4);
     assert_tool_use_block_start(&events[0], 0, "call_1", "Bash");
     assert_input_json_delta(&events[1], 0, "{\"co");
     assert_input_json_delta(&events[2], 0, "mmand\":\"ls\"}");
     assert_block_stop(&events[3], 0);
-    assert_message_delta(&events[4], "tool_use");
 
     assert!(state.truncated_openai_tool_indices().is_empty());
 
     let events = state.finalize();
-    assert_eq!(events.len(), 1);
-    assert_message_stop(&events[0]);
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "tool_use");
+    assert_message_stop(&events[1]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1197,7 +1243,7 @@ fn tool_truncated_unnamed_defaults_to_known_name() {
 
     // Truncated by length — should use the original "Write" name
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 3);
     assert_text_delta(
         &events[1],
         0,
@@ -1227,7 +1273,7 @@ fn truncation_notice_block_index_correct_after_text() {
 
     // Truncated by length — notice should be at index 1
     let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
-    assert_eq!(events.len(), 4);
+    assert_eq!(events.len(), 3);
     assert_text_block_start(&events[0], 1); // index 1 (after text at 0)
     assert_text_delta(
         &events[1],
@@ -1235,7 +1281,11 @@ fn truncation_notice_block_index_correct_after_text() {
         "[Tool call to \"Write\" was truncated due to output token limit]",
     );
     assert_block_stop(&events[2], 1);
-    assert_message_delta(&events[3], "max_tokens");
+
+    let events = state.finalize();
+    assert_eq!(events.len(), 2);
+    assert_message_delta(&events[0], "max_tokens");
+    assert_message_stop(&events[1]);
 }
 
 // ===========================================================================
@@ -1288,10 +1338,11 @@ fn output_tokens_nonzero_after_text_streaming() {
     let mut state = StreamingState::new(HashMap::new(), 0);
 
     state.process_chunk(&text_chunk("c1", "m1", "Hello world", None));
-    let events = state.process_chunk(&finish_chunk("c1", "m1", "stop"));
+    state.process_chunk(&finish_chunk("c1", "m1", "stop"));
+    let events = state.finalize();
 
     // The last event should be MessageDelta with output_tokens > 0.
-    let output_tokens = assert_message_delta(events.last().unwrap(), "end_turn");
+    let output_tokens = assert_message_delta(&events[events.len() - 2], "end_turn");
     assert!(
         output_tokens > 0,
         "output_tokens should be > 0 after text streaming, got {output_tokens}"
@@ -1307,9 +1358,10 @@ fn output_tokens_nonzero_after_tool_call() {
         "c1", "m1", 0, "call_1", "read_file", r#"{"path":"#,
     ));
     state.process_chunk(&tool_call_args_chunk("c1", "m1", 0, r#""/tmp/a.txt"}"#));
-    let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
+    state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
+    let events = state.finalize();
 
-    let output_tokens = assert_message_delta(events.last().unwrap(), "tool_use");
+    let output_tokens = assert_message_delta(&events[events.len() - 2], "tool_use");
     assert!(
         output_tokens > 0,
         "output_tokens should be > 0 after tool call, got {output_tokens}"
@@ -1326,9 +1378,10 @@ fn tool_json_accumulation_across_fragments() {
     ));
     state.process_chunk(&tool_call_args_chunk("c1", "m1", 0, "1"));
     state.process_chunk(&tool_call_args_chunk("c1", "m1", 0, "}"));
-    let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
+    state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
+    let events = state.finalize();
 
-    let output_tokens = assert_message_delta(events.last().unwrap(), "tool_use");
+    let output_tokens = assert_message_delta(&events[events.len() - 2], "tool_use");
     // {"a":1} is ~5 tokens — should be > 0
     assert!(
         output_tokens > 0,
@@ -1351,9 +1404,10 @@ fn truncated_tool_counts_notice_not_discarded_json() {
     ));
 
     // Truncate — the tool JSON is discarded, notice text replaces it.
-    let events = state.process_chunk(&finish_chunk("c1", "m1", "length"));
+    state.process_chunk(&finish_chunk("c1", "m1", "length"));
+    let events = state.finalize();
 
-    let output_tokens = assert_message_delta(events.last().unwrap(), "max_tokens");
+    let output_tokens = assert_message_delta(&events[events.len() - 2], "max_tokens");
     // The notice text is short: [Tool call to "write_file" was truncated ...]
     // Should be > 0 but fairly small.
     assert!(
@@ -1365,55 +1419,6 @@ fn truncated_tool_counts_notice_not_discarded_json() {
         output_tokens < 50,
         "output_tokens should only count the short notice, not discarded JSON, got {output_tokens}"
     );
-}
-
-/// When upstream usage arrives *after* `finish_reason` (the common OpenAI
-/// `stream_options.include_usage` pattern), the finish has already emitted
-/// `message_delta` with the tiktoken estimate. The upstream values are
-/// stored in `StreamingState` but have no further effect because
-/// `finalize()` skips the `message_delta` when `finish_emitted` is true.
-///
-/// This is a known architectural limitation — not a bug. The valid
-/// override path (upstream arrives *before* `finish_reason`) is tested by
-/// `upstream_output_tokens_before_finish`.
-#[test]
-fn upstream_output_tokens_stored_but_unused_when_arriving_after_finish() {
-    let mut state = StreamingState::new(HashMap::new(), 0);
-
-    state.process_chunk(&text_chunk("c1", "m1", "Hello world", None));
-
-    // Finish the stream normally — this emits message_delta with
-    // tiktoken-estimated output_tokens.
-    let finish_events = state.process_chunk(&finish_chunk("c1", "m1", "stop"));
-    let tiktoken_output_tokens = assert_message_delta(finish_events.last().unwrap(), "end_turn");
-    assert!(
-        tiktoken_output_tokens > 0,
-        "finish should emit tiktoken-estimated output_tokens, got {tiktoken_output_tokens}"
-    );
-
-    // Usage arrives in a separate final chunk with empty choices
-    // (matching OpenAI's stream_options.include_usage behavior).
-    let usage_chunk = ChatCompletionChunk {
-        id: "c1".to_string(),
-        object: "chat.completion.chunk".to_string(),
-        created: 1700000000,
-        model: "m1".to_string(),
-        choices: vec![],
-        usage: Some(Usage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-            extra: std::collections::HashMap::new(),
-        }),
-    };
-
-    state.process_chunk(&usage_chunk);
-
-    // Finalize — finish_emitted is true, so only MessageStop is emitted.
-    // No second MessageDelta with upstream values.
-    let events = state.finalize();
-    assert_eq!(events.len(), 1, "finalize should emit only MessageStop after finish");
-    assert_message_stop(&events[0]);
 }
 
 /// Upstream output tokens arrive before finish and are used in message_delta.
@@ -1441,8 +1446,9 @@ fn upstream_output_tokens_before_finish() {
     state.process_chunk(&usage_chunk);
 
     // Now finish — should use the upstream value.
-    let events = state.process_chunk(&finish_chunk("c1", "m1", "stop"));
-    let output_tokens = assert_message_delta(events.last().unwrap(), "end_turn");
+    state.process_chunk(&finish_chunk("c1", "m1", "stop"));
+    let events = state.finalize();
+    let output_tokens = assert_message_delta(&events[events.len() - 2], "end_turn");
     assert_eq!(
         output_tokens, 50,
         "Should use upstream completion_tokens, got {output_tokens}"
@@ -1555,22 +1561,15 @@ fn output_tokens_counts_text_and_tool_json() {
     state.process_chunk(&tool_call_start_chunk(
         "c1", "m1", 0, "call_1", "read_file", r#"{"path":"/tmp/a.txt"}"#,
     ));
-    let events = state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
+    state.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
+    let events = state.finalize();
 
-    let output_tokens = assert_message_delta(events.last().unwrap(), "tool_use");
+    let output_tokens = assert_message_delta(&events[events.len() - 2], "tool_use");
     // "Let me read that file." ~= 6 tokens, {"path":"/tmp/a.txt"} ~= 10 tokens
     assert!(
         output_tokens > 5,
         "Should count both text and tool JSON, got {output_tokens}"
     );
-}
-
-/// Finalize with no chunks processed returns empty.
-#[test]
-fn finalize_no_chunks_returns_empty() {
-    let mut state = StreamingState::new(HashMap::new(), 100);
-    let events = state.finalize();
-    assert!(events.is_empty(), "finalize with no chunks should return empty");
 }
 
 /// Finalize emits real output_tokens (not hardcoded 0).
@@ -1621,8 +1620,9 @@ fn output_tokens_increase_with_response_length() {
     // Short response
     let mut state_short = StreamingState::new(HashMap::new(), 0);
     state_short.process_chunk(&text_chunk("c1", "m1", "Hi", None));
-    let events = state_short.process_chunk(&finish_chunk("c1", "m1", "stop"));
-    let short_output = assert_message_delta(events.last().unwrap(), "end_turn");
+    state_short.process_chunk(&finish_chunk("c1", "m1", "stop"));
+    let events = state_short.finalize();
+    let short_output = assert_message_delta(&events[events.len() - 2], "end_turn");
 
     // Long response
     let mut state_long = StreamingState::new(HashMap::new(), 0);
@@ -1635,8 +1635,9 @@ fn output_tokens_increase_with_response_length() {
          compared to the short response above.",
         None,
     ));
-    let events = state_long.process_chunk(&finish_chunk("c1", "m1", "stop"));
-    let long_output = assert_message_delta(events.last().unwrap(), "end_turn");
+    state_long.process_chunk(&finish_chunk("c1", "m1", "stop"));
+    let events = state_long.finalize();
+    let long_output = assert_message_delta(&events[events.len() - 2], "end_turn");
 
     assert!(
         short_output > 0,
@@ -1646,4 +1647,79 @@ fn output_tokens_increase_with_response_length() {
         long_output > short_output,
         "Longer response should have more output_tokens: short={short_output}, long={long_output}"
     );
+}
+
+// ===========================================================================
+// Test: protocol fixes (usage after finish, empty stream, truncation counts)
+// ===========================================================================
+
+/// Upstream usage arriving after `finish_reason` (OpenAI `include_usage`
+/// pattern) overrides the local estimate, because `message_delta` is only
+/// emitted from `finalize()`.
+#[test]
+fn upstream_usage_after_finish_is_reported() {
+    let mut state = StreamingState::new(HashMap::new(), 0);
+    state.process_chunk(&text_chunk("c1", "m1", "Hello world", None));
+    let finish_events = state.process_chunk(&finish_chunk("c1", "m1", "stop"));
+    assert!(
+        !finish_events.iter().any(|e| matches!(e, StreamEvent::MessageDelta { .. })),
+        "message_delta must be deferred to finalize"
+    );
+    state.process_chunk(&ChatCompletionChunk {
+        id: "c1".to_string(),
+        object: "chat.completion.chunk".to_string(),
+        created: 1700000000,
+        model: "m1".to_string(),
+        choices: vec![],
+        usage: Some(Usage {
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            total_tokens: 150,
+            extra: std::collections::HashMap::new(),
+        }),
+    });
+    let events = state.finalize();
+    assert_eq!(events.len(), 2);
+    assert_eq!(assert_message_delta(&events[0], "end_turn"), 50);
+    assert_message_stop(&events[1]);
+}
+
+/// An upstream stream with no chunks still yields a well-formed message.
+#[test]
+fn empty_stream_produces_complete_message() {
+    let mut state = StreamingState::new(HashMap::new(), 7).with_fallback_model("claude-x");
+    let events = state.finalize();
+    assert_eq!(events.len(), 3, "got {events:?}");
+    match &events[0] {
+        StreamEvent::MessageStart { message } => {
+            assert_eq!(message.model, "claude-x");
+            assert!(message.id.starts_with("msg_") && message.id.len() > 4);
+            assert_eq!(message.usage.input_tokens, 7);
+        }
+        other => panic!("Expected MessageStart, got {other:?}"),
+    }
+    assert_message_delta(&events[1], "end_turn");
+    assert_message_stop(&events[2]);
+}
+
+/// Truncating the second tool call keeps the first tool's JSON in the count.
+#[test]
+fn truncation_keeps_completed_tool_json_in_output_tokens() {
+    let long_args = r#"{"path": "/some/fairly/long/path/to/a/file/that/has/many/tokens.rs"}"#;
+
+    let mut only_first = StreamingState::new(HashMap::new(), 0);
+    only_first.process_chunk(&tool_call_start_chunk("c1", "m1", 0, "call_1", "Read", ""));
+    only_first.process_chunk(&tool_call_args_chunk("c1", "m1", 0, long_args));
+    only_first.process_chunk(&finish_chunk("c1", "m1", "tool_calls"));
+    let baseline = assert_message_delta(&only_first.finalize()[0], "tool_use");
+
+    let mut state = StreamingState::new(HashMap::new(), 0);
+    state.process_chunk(&tool_call_start_chunk("c1", "m1", 0, "call_1", "Read", ""));
+    state.process_chunk(&tool_call_args_chunk("c1", "m1", 0, long_args));
+    state.process_chunk(&tool_call_start_chunk("c1", "m1", 1, "call_2", "Write", ""));
+    state.process_chunk(&tool_call_args_chunk("c1", "m1", 1, r#"{"pa"#));
+    state.process_chunk(&finish_chunk("c1", "m1", "length"));
+    let events = state.finalize();
+    let tokens = assert_message_delta(&events[events.len() - 2], "max_tokens");
+    assert!(tokens > baseline, "expected > {baseline} (first tool JSON + notice), got {tokens}");
 }

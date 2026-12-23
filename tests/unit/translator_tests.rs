@@ -18,6 +18,7 @@ fn translates_single_tool_to_openai_format() {
                 "command": { "type": "string", "description": "The command to run" }
             })),
             required: Some(vec!["command".to_string()]),
+            extra: Default::default(),
         },
     }];
 
@@ -46,6 +47,7 @@ fn translates_multiple_tools() {
                     "command": { "type": "string" }
                 })),
                 required: Some(vec!["command".to_string()]),
+                extra: Default::default(),
             },
         },
         ToolDefinition {
@@ -57,6 +59,7 @@ fn translates_multiple_tools() {
                     "path": { "type": "string" }
                 })),
                 required: Some(vec!["path".to_string()]),
+                extra: Default::default(),
             },
         },
     ];
@@ -77,6 +80,7 @@ fn translates_tool_without_description() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -107,6 +111,7 @@ fn short_name_not_truncated() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -126,6 +131,7 @@ fn name_at_exactly_64_chars_not_truncated() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -145,6 +151,7 @@ fn name_at_65_chars_is_truncated() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -166,6 +173,7 @@ fn truncated_name_is_deterministic() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -189,6 +197,7 @@ fn truncated_name_has_hash_suffix() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -227,6 +236,7 @@ fn unicode_name_truncation_respects_char_count() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -267,6 +277,7 @@ fn restore_truncated_name() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -301,6 +312,7 @@ fn roundtrip_with_mixed_names() {
                 schema_type: "object".to_string(),
                 properties: None,
                 required: None,
+                extra: Default::default(),
             },
         },
         ToolDefinition {
@@ -310,6 +322,7 @@ fn roundtrip_with_mixed_names() {
                 schema_type: "object".to_string(),
                 properties: None,
                 required: None,
+                extra: Default::default(),
             },
         },
     ];
@@ -341,6 +354,7 @@ fn schema_type_preserved() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -369,6 +383,7 @@ fn schema_properties_preserved() {
             schema_type: "object".to_string(),
             properties: Some(properties.clone()),
             required: Some(vec!["path".to_string()]),
+            extra: Default::default(),
         },
     }];
 
@@ -388,6 +403,7 @@ fn schema_without_properties_or_required() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
@@ -422,6 +438,7 @@ fn schema_with_nested_objects_preserved() {
             schema_type: "object".to_string(),
             properties: Some(properties.clone()),
             required: Some(vec!["config".to_string()]),
+            extra: Default::default(),
         },
     }];
 
@@ -451,6 +468,7 @@ fn translated_tool_serializes_to_valid_json() {
                 }
             })),
             required: Some(vec!["location".to_string()]),
+            extra: Default::default(),
         },
     }];
 
@@ -480,6 +498,7 @@ fn translated_tool_without_optional_fields_omits_them_in_json() {
             schema_type: "object".to_string(),
             properties: None,
             required: None,
+            extra: Default::default(),
         },
     }];
 
