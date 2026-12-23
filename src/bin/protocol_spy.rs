@@ -392,7 +392,7 @@ fn headers_to_json(headers: &reqwest::header::HeaderMap) -> Value {
         .map(|(k, v)| {
             (
                 k.as_str().to_string(),
-                Value::String(v.to_str().unwrap_or("<binary>").to_string()),
+                Value::String(maybe_redact(k.as_str(), v.to_str().unwrap_or("<binary>"))),
             )
         })
         .collect();
@@ -405,7 +405,7 @@ fn axum_headers_to_json(headers: &HeaderMap) -> Value {
         .map(|(k, v)| {
             (
                 k.as_str().to_string(),
-                Value::String(v.to_str().unwrap_or("<binary>").to_string()),
+                Value::String(maybe_redact(k.as_str(), v.to_str().unwrap_or("<binary>"))),
             )
         })
         .collect();
@@ -551,10 +551,9 @@ fn log_sse_event_console(index: usize, event: &Value) {
         "content_block_delta" => {
             if let Some(delta) = event.get("delta") {
                 if let Some(text) = delta.get("text").and_then(|t| t.as_str()) {
-                    let truncated = if text.len() > 80 {
-                        format!("{}...", &text[..80])
-                    } else {
-                        text.to_string()
+                    let truncated = match text.char_indices().nth(80) {
+                        Some((idx, _)) => format!("{}...", &text[..idx]),
+                        None => text.to_string(),
                     };
                     format!("text: {:?}", truncated)
                 } else if delta.get("partial_json").is_some() {

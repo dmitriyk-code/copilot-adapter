@@ -1,7 +1,10 @@
-use tiktoken_rs::cl100k_base;
+use std::sync::OnceLock;
+
+use tiktoken_rs::{cl100k_base, CoreBPE};
 
 use crate::anthropic::types::{
-    AnthropicRequest, ContentBlock, ContentBlockInput, CountTokensRequest, SystemInput,
+    AnthropicMessage, AnthropicRequest, ContentBlock, ContentBlockInput, CountTokensRequest, SystemInput,
+    ToolDefinition,
     ToolResultContent,
 };
 
@@ -30,20 +33,28 @@ pub enum TokenCountError {
 /// Returns 0 on encoder failure — token counting is best-effort and must not
 /// block the request.
 pub fn count_tokens_for_request(request: &AnthropicRequest) -> u32 {
-    let count_request = CountTokensRequest {
-        model: request.model.clone(),
-        messages: request.messages.clone(),
-        system: request.system.clone(),
-        tools: request.tools.clone(),
-    };
-    count_tokens(&count_request).unwrap_or(0)
+    count_parts(
+        request.system.as_ref(),
+        &request.messages,
+        request.tools.as_deref(),
+    )
+    .unwrap_or(0)
+}
+
+/// Shared, lazily-initialized `cl100k_base` encoder. Building the BPE is
+/// expensive (vocabulary load + regex compilation), so it is done once.
+fn encoder() -> Result<&'static CoreBPE, TokenCountError> {
+    static BPE: OnceLock<Result<CoreBPE, String>> = OnceLock::new();
+    BPE.get_or_init(|| cl100k_base().map_err(|e| e.to_string()))
+        .as_ref()
+        .map_err(|e| TokenCountError::EncoderInit(e.clone()))
 }
 
 /// Count output tokens for a completed response string.
 ///
 /// Tokenizes `text` using `cl100k_base`. Returns 0 on encoder failure.
 pub fn count_output_tokens(text: &str) -> u32 {
-    match cl100k_base() {
+    match encoder() {
         Ok(bpe) => bpe.encode_with_special_tokens(text).len() as u32,
         Err(_) => 0,
     }
@@ -54,30 +65,36 @@ pub fn count_output_tokens(text: &str) -> u32 {
 /// Includes tokens from the system prompt, all messages (with per-message
 /// overhead), and tool definitions. Image and document blocks use a fixed estimate.
 ///
-/// NOTE: `cl100k_base()` is called on every invocation, which loads the BPE
-/// vocabulary data each time. This is an accepted trade-off for simplicity —
-/// see Open Question 4 in the design document (ROOT-AND-COUNT-TOKENS.plan.md).
-/// TODO: If profiling shows this becomes a bottleneck at high request rates,
-/// consider caching the encoder in AppState behind an Arc.
 pub fn count_tokens(request: &CountTokensRequest) -> Result<u32, TokenCountError> {
-    let bpe =
-        cl100k_base().map_err(|e| TokenCountError::EncoderInit(e.to_string()))?;
+    count_parts(
+        request.system.as_ref(),
+        &request.messages,
+        request.tools.as_deref(),
+    )
+}
+
+fn count_parts(
+    system: Option<&SystemInput>,
+    messages: &[AnthropicMessage],
+    tools: Option<&[ToolDefinition]>,
+) -> Result<u32, TokenCountError> {
+    let bpe = encoder()?;
 
     let mut total: usize = 0;
 
     // System prompt
-    if let Some(system) = &request.system {
-        total += count_system_tokens(&bpe, system)?;
+    if let Some(system) = system {
+        total += count_system_tokens(bpe, system)?;
     }
 
     // Messages
-    for msg in &request.messages {
+    for msg in messages {
         total += MESSAGE_OVERHEAD;
-        total += count_content_tokens(&bpe, &msg.content)?;
+        total += count_content_tokens(bpe, &msg.content)?;
     }
 
     // Tool definitions
-    if let Some(tools) = &request.tools {
+    if let Some(tools) = tools {
         for tool in tools {
             let json = serde_json::to_string(tool)
                 .map_err(|e| TokenCountError::Serialization(e.to_string()))?;

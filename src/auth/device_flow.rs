@@ -67,10 +67,20 @@ impl Default for DeviceFlowAuth {
     }
 }
 
+/// HTTP client with timeouts so a stalled GitHub call can't hold the token
+/// refresh lock forever.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
 impl DeviceFlowAuth {
     pub fn new() -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client(),
             device_code_url: GITHUB_DEVICE_CODE_URL.to_string(),
             token_url: GITHUB_TOKEN_URL.to_string(),
             copilot_token_url: COPILOT_TOKEN_URL.to_string(),
@@ -84,7 +94,7 @@ impl DeviceFlowAuth {
         copilot_token_url: String,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client(),
             device_code_url,
             token_url,
             copilot_token_url,

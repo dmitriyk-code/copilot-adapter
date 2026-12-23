@@ -15,14 +15,110 @@ use std::path::Path;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+fn new_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    Ok(tokio::runtime::Builder::new_multi_thread().enable_all().build()?)
+}
+
+fn main() -> anyhow::Result<()> {
+    #[allow(unused_mut)]
+    let mut cli = Cli::parse();
 
     // Auto-migrate from flat directory layout to profile-based layout.
     // Idempotent — no-op once profiles/ directory exists.
     copilot_adapter::profile::migrate_to_profiles();
 
+    // Unix daemon mode: do the interactive pre-start work on a short-lived
+    // runtime, drop it, fork, and only then start a fresh runtime for the
+    // server. fork() only keeps the calling thread, so forking while a
+    // multi-threaded runtime is running leaves the child with dead workers.
+    #[cfg(unix)]
+    if let Command::Start {
+        daemon: true,
+        port,
+        ref host,
+        ref log_level,
+        ref log_file,
+        ref mut skip_auth,
+        ref mut quiet,
+        ref profile,
+        ..
+    } = cli.command
+    {
+        {
+            let rt = new_runtime()?;
+            // The validated TokenManager is dropped here; the child builds its own.
+            rt.block_on(prepare_start(profile, port, *skip_auth))?;
+        }
+        if !*quiet {
+            guidance::display_daemon_guidance(host, port, None);
+        }
+        daemon::daemonize(log_file.as_deref())?;
+        init_tracing_to_file(log_level, log_file.as_deref());
+        // The child has no terminal: never prompt or print guidance.
+        *skip_auth = true;
+        *quiet = true;
+    }
+
+    new_runtime()?.block_on(run(cli))
+}
+
+/// Pre-start checks shared by foreground and daemon modes: port conflicts,
+/// already-running detection, and (unless `skip_auth`) credential validation
+/// with interactive re-auth. Must run while the terminal is still attached.
+async fn prepare_start(
+    profile_name: &str,
+    port: u16,
+    skip_auth: bool,
+) -> anyhow::Result<(Profile, Option<std::sync::Arc<TokenManager>>)> {
+    let pm = ProfileManager::new();
+    let profile = pm.get(profile_name)?;
+
+    // Check port conflicts across all profiles
+    pm.check_port_conflict(port, &profile.name)?;
+
+    // Check if this profile's instance is already running
+    if let Some(status) = read_status_from(&profile.status_path()) {
+        if daemon::process_exists(status.pid) {
+            eprintln!(
+                "Profile '{}' is already running (PID {}).",
+                profile.name, status.pid
+            );
+            eprintln!(
+                "Use 'copilot-adapter stop --profile {}' to stop it first.",
+                profile.name
+            );
+            std::process::exit(1);
+        }
+        // Stale status file — clean up
+        remove_status_from(&profile.status_path());
+    }
+
+    // Pre-start auth check. A valid TokenManager with a cached Copilot token
+    // is returned so the server can reuse it without a redundant exchange.
+    if skip_auth {
+        return Ok((profile, None));
+    }
+    let store =
+        storage::create_storage_for_profile(profile.credentials_path(), profile.name.clone())?;
+    if store.get_github_token().is_err() {
+        eprintln!("No authentication credentials found.");
+        eprintln!("Starting authentication flow...\n");
+        run_auth_for_profile(&profile, false).await?;
+        return Ok((profile, None));
+    }
+    let manager = std::sync::Arc::new(TokenManager::new(store, DeviceFlowAuth::new()).await?);
+    match manager.get_valid_token().await {
+        Ok(_) => Ok((profile, Some(manager))),
+        Err(e) => {
+            eprintln!("Stored token is invalid or expired: {e}");
+            eprintln!("Starting re-authentication...\n");
+            run_auth_for_profile(&profile, true).await?;
+            Ok((profile, None))
+        }
+    }
+}
+
+async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Start {
             daemon: is_daemon,
@@ -40,80 +136,13 @@ async fn main() -> anyhow::Result<()> {
             disable_native_tools,
             profile: profile_name,
         } => {
-            let pm = ProfileManager::new();
-            let profile = pm.get(&profile_name)?;
-
-            // Check port conflicts across all profiles
-            pm.check_port_conflict(port, &profile.name)?;
-
-            // Check if this profile's instance is already running
-            if let Some(status) = read_status_from(&profile.status_path()) {
-                if daemon::process_exists(status.pid) {
-                    eprintln!(
-                        "Profile '{}' is already running (PID {}).",
-                        profile.name, status.pid
-                    );
-                    eprintln!(
-                        "Use 'copilot-adapter stop --profile {}' to stop it first.",
-                        profile.name
-                    );
-                    std::process::exit(1);
-                }
-                // Stale status file — clean up
-                remove_status_from(&profile.status_path());
-            }
-
-            // Pre-start auth check. If the check produces a valid TokenManager
-            // with a cached Copilot token, we keep it and reuse it for the server
-            // to avoid a redundant token-exchange network call on startup.
-            let pre_validated_manager: Option<std::sync::Arc<TokenManager>> = if !skip_auth {
-                let store = storage::create_storage_for_profile(
-                    profile.credentials_path(),
-                    profile.name.clone(),
-                )?;
-                let has_token = store.get_github_token().is_ok();
-
-                if !has_token {
-                    // Auth check runs before daemonization — parent has terminal access.
-                    eprintln!("No authentication credentials found.");
-                    eprintln!("Starting authentication flow...\n");
-                    run_auth_for_profile(&profile, false).await?;
-                    // run_auth uses its own TokenManager; create a fresh one for the server later.
-                    None
-                } else {
-                    // Token exists — verify it's actually valid.
-                    let auth_client = DeviceFlowAuth::new();
-                    let manager =
-                        std::sync::Arc::new(TokenManager::new(store, auth_client).await?);
-
-                    match manager.get_valid_token().await {
-                        Ok(_) => Some(manager),
-                        Err(e) => {
-                            eprintln!("Stored token is invalid or expired: {e}");
-                            // Re-auth runs before daemonization — parent has terminal access.
-                            eprintln!("Starting re-authentication...\n");
-                            run_auth_for_profile(&profile, true).await?;
-                            None
-                        }
-                    }
-                }
-            } else {
-                None
-            };
+            let (profile, pre_validated_manager) =
+                prepare_start(&profile_name, port, skip_auth).await?;
 
             if is_daemon {
-                #[cfg(unix)]
-                {
-                    // Print brief daemon guidance before daemonizing, while we
-                    // still have access to the parent's terminal.
-                    if !quiet {
-                        guidance::display_daemon_guidance(&host, port, None);
-                    }
-                    // On Unix, daemonize via double-fork before starting the server.
-                    // After daemonize() we are in the child process.
-                    daemon::daemonize(log_file.as_deref())?;
-                    init_tracing_to_file(&log_level, log_file.as_deref());
-                }
+                // On Unix the process was already daemonized in `main()` before
+                // the Tokio runtime was created (forking a running multi-threaded
+                // runtime is unsound), and tracing was initialized there.
 
                 #[cfg(windows)]
                 {
