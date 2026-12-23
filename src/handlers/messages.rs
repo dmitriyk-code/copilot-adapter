@@ -461,8 +461,8 @@ async fn handle_streaming(
     // For non-tool streaming, fire conversation log at the end if builder is present.
     // Normal streaming path (no tool parsing) — translate events inline.
     let event_stream = async_stream::stream! {
-        let mut content_block_opened = false;
-        let mut message_started = false;
+        let mut streaming_state =
+            StreamingState::new(HashMap::new(), input_tokens).with_fallback_model(model.clone());
         let mut last_finish_reason: Option<String> = None;
         let mut content_buffer = String::new();
 
@@ -485,70 +485,21 @@ async fn handle_streaming(
                         }
                     }
 
-                    if !message_started {
-                        let msg = build_message_start_response(&chunk.id, &model, input_tokens);
-                        let event = StreamEvent::MessageStart { message: msg };
-                        let json = match serde_json::to_string(&event) {
-                            Ok(j) => j,
-                            Err(e) => {
-                                tracing::error!("failed to serialise SSE event: {e}");
-                                return;
-                            }
-                        };
-                        yield Ok::<Event, Infallible>(
-                            Event::default().event("message_start").data(json)
-                        );
-                        message_started = true;
-                    }
-
-                    let mut serialisation_failed = false;
+                    // Track content for conversation logging.
                     for choice in &chunk.choices {
-                        // Handle text content deltas
                         if let Some(ref text) = choice.delta.content {
                             content_buffer.push_str(text);
-
-                            if !content_block_opened {
-                                let event = StreamEvent::ContentBlockStart {
-                                    index: 0,
-                                content_block: ResponseContentBlock::text(String::new()),
-                                };
-                                let json = match serde_json::to_string(&event) {
-                                    Ok(j) => j,
-                                    Err(e) => {
-                                        tracing::error!("failed to serialise SSE event: {e}");
-                                        serialisation_failed = true;
-                                        break;
-                                    }
-                                };
-                                yield Ok(Event::default().event("content_block_start").data(json));
-                                content_block_opened = true;
-                            }
-
-                            let event = StreamEvent::ContentBlockDelta {
-                                index: 0,
-                                delta: ContentDelta::Text(TextDelta {
-                                    delta_type: "text_delta".to_string(),
-                                    text: text.clone(),
-                                }),
-                            };
-                            let json = match serde_json::to_string(&event) {
-                                Ok(j) => j,
-                                Err(e) => {
-                                    tracing::error!("failed to serialise SSE event: {e}");
-                                    serialisation_failed = true;
-                                    break;
-                                }
-                            };
-                            yield Ok(Event::default().event("content_block_delta").data(json));
                         }
-
-                        // Track finish_reason for the final message_delta
                         if choice.finish_reason.is_some() {
                             last_finish_reason = choice.finish_reason.clone();
                         }
                     }
-                    if serialisation_failed {
-                        return;
+
+                    for event in streaming_state.process_chunk(&chunk) {
+                        match sse_event(&event) {
+                            Some(ev) => yield Ok::<Event, Infallible>(ev),
+                            None => return,
+                        }
                     }
                 }
                 Err(e) => {
@@ -565,49 +516,13 @@ async fn handle_streaming(
             }
         }
 
-        // Close the content block if one was opened
-        if content_block_opened {
-            let event = StreamEvent::ContentBlockStop { index: 0 };
-            let json = match serde_json::to_string(&event) {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::error!("failed to serialise SSE event: {e}");
-                    return;
-                }
-            };
-            yield Ok(Event::default().event("content_block_stop").data(json));
-        }
-
-        // Emit message_delta with stop reason and usage.
-        if message_started {
-            let stop_reason = map_stop_reason(last_finish_reason.as_deref());
-            let output_tokens = token_counter::count_output_tokens(&content_buffer);
-            let event = StreamEvent::MessageDelta {
-                delta: MessageDeltaBody {
-                    stop_reason,
-                    stop_sequence: None,
-                },
-                usage: MessageDeltaUsage { output_tokens },
-            };
-            let json = match serde_json::to_string(&event) {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::error!("failed to serialise SSE event: {e}");
-                    return;
-                }
-            };
-            yield Ok(Event::default().event("message_delta").data(json));
-
-            // Emit message_stop
-            let event = StreamEvent::MessageStop {};
-            let json = match serde_json::to_string(&event) {
-                Ok(j) => j,
-                Err(e) => {
-                    tracing::error!("failed to serialise SSE event: {e}");
-                    return;
-                }
-            };
-            yield Ok(Event::default().event("message_stop").data(json));
+        // Close open blocks and emit message_delta + message_stop. Always
+        // produces a well-formed message, even if upstream sent no chunks.
+        for event in streaming_state.finalize() {
+            match sse_event(&event) {
+                Some(ev) => yield Ok::<Event, Infallible>(ev),
+                None => return,
+            }
         }
 
         // --- Conversation log: write cycle for non-tool streaming ---
@@ -1385,6 +1300,18 @@ async fn handle_native_tools_streaming(
 }
 
 /// Map an Anthropic `StreamEvent` to its SSE event name.
+/// Serialize a [`StreamEvent`] into an SSE [`Event`]. Returns `None` (after
+/// logging) if serialization fails, in which case the stream should end.
+fn sse_event(event: &StreamEvent) -> Option<Event> {
+    match serde_json::to_string(event) {
+        Ok(json) => Some(Event::default().event(stream_event_type(event)).data(json)),
+        Err(e) => {
+            tracing::error!("failed to serialise SSE event: {e}");
+            None
+        }
+    }
+}
+
 fn stream_event_type(event: &StreamEvent) -> &'static str {
     match event {
         StreamEvent::MessageStart { .. } => "message_start",

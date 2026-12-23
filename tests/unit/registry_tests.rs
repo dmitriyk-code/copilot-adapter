@@ -14,6 +14,7 @@ fn make_tool(name: &str, properties: serde_json::Value) -> ToolDefinition {
             schema_type: "object".to_string(),
             properties: Some(properties),
             required: None,
+            extra: Default::default(),
         },
     }
 }

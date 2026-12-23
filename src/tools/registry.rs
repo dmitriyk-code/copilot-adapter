@@ -153,6 +153,7 @@ mod tests {
                 schema_type: "object".to_string(),
                 properties: Some(properties),
                 required: None,
+                extra: Default::default(),
             },
         }
     }
@@ -211,6 +212,7 @@ mod tests {
                 schema_type: "object".to_string(),
                 properties: None,
                 required: None,
+                extra: Default::default(),
             },
         };
         let registry = ToolRegistry::from_tools(&[tool]);

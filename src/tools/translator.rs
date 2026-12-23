@@ -85,7 +85,9 @@ fn truncate_tool_name(name: &str) -> (String, bool) {
 
 /// Translate Anthropic InputSchema to OpenAI parameters format.
 fn translate_input_schema(schema: &InputSchema) -> Option<serde_json::Value> {
-    let mut params = serde_json::Map::new();
+    // Start from the extra keywords so `$defs`, `additionalProperties`, etc.
+    // are preserved; the known fields below take precedence.
+    let mut params = schema.extra.clone();
 
     params.insert(
         "type".into(),

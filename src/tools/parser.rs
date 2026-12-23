@@ -124,13 +124,20 @@ fn parse_xml_params(
     // Match opening tags and manually find their closing counterpart.
     // The `regex` crate does not support backreferences, so we locate
     // `</tag_name>` with a simple string search instead.
-    for cap in OPEN_TAG.captures_iter(params_content) {
+    //
+    // Only top-level tags are parameters: after reading one, scanning resumes
+    // after its closing tag so nested markup inside a value (e.g. HTML/XML
+    // file contents) does not produce spurious parameters.
+    let mut cursor = 0;
+    while let Some(cap) = OPEN_TAG.captures_at(params_content, cursor) {
         let full_match = cap.get(0).unwrap();
         let name = cap.get(1).unwrap().as_str();
         let closing_tag = format!("</{name}>");
 
         let after_open = full_match.end();
+        cursor = after_open;
         if let Some(close_pos) = params_content[after_open..].find(&closing_tag) {
+            cursor = after_open + close_pos + closing_tag.len();
             let value = &params_content[after_open..after_open + close_pos];
             let trimmed = value.trim();
 
@@ -506,6 +513,16 @@ mod tests {
         let content = "<name>  hello world  </name>";
         let params = parse_xml_params(content, "", None);
         assert_eq!(params["name"], "hello world");
+    }
+
+    #[test]
+    fn parse_xml_params_nested_tags_not_split() {
+        let content = "<content><div><b>hi</b></div></content><path>/x.html</path>";
+        let params = parse_xml_params(content, "", None);
+        let obj = params.as_object().unwrap();
+        assert_eq!(obj.len(), 2, "got {obj:?}");
+        assert_eq!(params["content"], "<div><b>hi</b></div>");
+        assert_eq!(params["path"], "/x.html");
     }
 
     #[test]
